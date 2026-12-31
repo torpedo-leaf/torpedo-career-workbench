@@ -4,6 +4,7 @@ import test, { mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { promisify } from 'node:util';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -12,6 +13,8 @@ import { validateEvent, createOrUpdateAppleScript, inspectLegacyAlarmsJxaSource 
 import { buildDashboardPayload } from './dashboard.mjs';
 import { deriveInterviewPipeline, validateInterviewProcess } from './interview-process.mjs';
 import { validateContextCatalog, validateRepositoryLinks, auditRepositoryConsistency, auditOpportunity } from './workbench-data.mjs';
+import { truncateUtf8 } from './formatters.mjs';
+import { EXIT_USAGE, suggestSlugs } from './errors.mjs';
 const execFileAsync = promisify(execFile);
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const WORKBENCH = join(ROOT, 'scripts', 'workbench.mjs');
@@ -1041,4 +1044,172 @@ test('多文件提交中途失败时还原先前写入，不留下临时文件',
     assert.equal(await readFile(first, 'utf8'), 'first-before'); assert.equal(await readFile(second, 'utf8'), 'second-before');
     assert.deepEqual((await fs.readdir(temp)).sort(), ['first.md', 'second.md']);
   } finally { tracker.mock.restore(); await rm(temp, { recursive: true, force: true }); }
+});
+
+test('Agent-First CLI：brief、--active/--cycle、--format agent 与 UTF-8 安全字节截断', async () => {
+  const activeSlug = `test-brief-active-${Date.now()}`;
+  const offerSlug = `test-brief-offer-${Date.now()}`;
+  const closedSlug = `test-brief-closed-${Date.now()}`;
+  const dirs = [activeSlug, offerSlug, closedSlug].map(s => join(ROOT, 'interview-prep/opportunities', s));
+  try {
+    for (const [slug, company, type, cycle] of [
+      [activeSlug, '活跃科技', 'internship', '2027-spring'],
+      [offerSlug, '录用科技', 'campus', '2027-spring'],
+      [closedSlug, '关闭科技', 'internship', '2026-autumn']
+    ]) {
+      assert.equal((await run(WORKBENCH, ['new-opportunity', '--slug', slug, '--company', company, '--role', '推理工程师', '--type', type, '--cycle', cycle])).code, 0);
+    }
+    assert.equal((await run(WORKBENCH, ['set-gate', '--slug', offerSlug, '--gate', 'G3'])).code, 0);
+    assert.equal((await run(WORKBENCH, ['set-status', '--slug', offerSlug, '--status', 'Offer'])).code, 0);
+    assert.equal((await run(WORKBENCH, ['set-gate', '--slug', closedSlug, '--gate', 'G4'])).code, 0);
+    assert.equal((await run(WORKBENCH, ['set-status', '--slug', closedSlug, '--status', '未通过'])).code, 0);
+
+    const briefJson = await run(WORKBENCH, ['brief', '--active', '--cycle', '2027-spring', '--format', 'json']);
+    assert.equal(briefJson.code, 0, briefJson.stderr);
+    const payload = JSON.parse(briefJson.stdout);
+    assert.equal(payload.summary.active, 1);
+    assert.equal(payload.summary.offers, 1);
+    assert.equal(payload.active[0].slug, activeSlug);
+    assert.equal(payload.offers[0].slug, offerSlug);
+
+    const briefAgent = await run(WORKBENCH, ['brief', '--active', '--cycle', '2027-spring', '--format', 'agent']);
+    assert.equal(briefAgent.code, 0, briefAgent.stderr);
+    assert.match(briefAgent.stdout, /## Active Opportunities/);
+    assert.match(briefAgent.stdout, /## Offers/);
+    const briefMain = briefAgent.stdout.split('## Repository Consistency')[0];
+    assert.doesNotMatch(briefMain, new RegExp(closedSlug));
+
+    const ctxAgent = await run(WORKBENCH, ['context', '--slug', activeSlug, '--format', 'agent', '--max-bytes', '380']);
+    assert.equal(ctxAgent.code, 0, ctxAgent.stderr);
+    assert.ok(Buffer.byteLength(ctxAgent.stdout, 'utf8') <= 380);
+    assert.doesNotMatch(ctxAgent.stdout, /\uFFFD/);
+    assert.match(ctxAgent.stdout, /external_research:/);
+    assert.match(ctxAgent.stdout, /truncated:/);
+
+    const listJson = await run(WORKBENCH, ['list', '--active', '--cycle', '2027-spring', '--format', 'json']);
+    assert.equal(listJson.code, 0, listJson.stderr);
+    const listed = JSON.parse(listJson.stdout);
+    assert.deepEqual(listed.map(item => item.slug).sort(), [activeSlug, offerSlug].sort());
+
+    // 裸调 context 保持向后兼容 JSON
+    const ctxBare = await run(WORKBENCH, ['context', '--slug', activeSlug]);
+    assert.equal(ctxBare.code, 0, ctxBare.stderr);
+    assert.equal(JSON.parse(ctxBare.stdout).slug, activeSlug);
+  } finally {
+    for (const dir of dirs) await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('结构化错误契约（--format json）：stderr 单条 JSON、近似 slug 建议与退出码 64', async () => {
+  const missing = await run(WORKBENCH, ['context', '--slug', 'example-infr', '--format', 'json']);
+  assert.equal(missing.code, EXIT_USAGE);
+  assert.equal(missing.stdout.trim(), '');
+  const parsed = JSON.parse(missing.stderr.trim());
+  assert.equal(parsed.ok, false);
+  assert.equal(parsed.error_code, 'opportunity_not_found');
+  assert.ok(Array.isArray(parsed.suggestions));
+  assert.ok(parsed.suggestions.includes('example-infra'));
+
+  const conflict = await run(WORKBENCH, ['list', '--json', '--format', 'agent']);
+  assert.equal(conflict.code, EXIT_USAGE);
+  assert.match(conflict.stderr, /不能同时使用/);
+
+  const badBudget = await run(WORKBENCH, ['brief', '--format', 'json', '--max-bytes', '512']);
+  assert.equal(badBudget.code, EXIT_USAGE);
+  const badBudgetJson = JSON.parse(badBudget.stderr.trim());
+  assert.equal(badBudgetJson.error_code, 'invalid_option_combination');
+
+  const unknownFlag = await run(WORKBENCH, ['list', '--activ', '--format', 'json']);
+  assert.equal(unknownFlag.code, EXIT_USAGE);
+  const unknownJson = JSON.parse(unknownFlag.stderr.trim());
+  assert.equal(unknownJson.error_code, 'unknown_option');
+
+  assert.deepEqual(suggestSlugs('examp', ['example-infra', 'other-role']), ['example-infra']);
+  const cjk = '中文测试内容'.repeat(40);
+  const cut = truncateUtf8(cjk, 180);
+  assert.ok(Buffer.byteLength(cut, 'utf8') <= 180);
+  assert.ok(!cut.includes('\uFFFD'));
+});
+
+test('过滤 audit 不把未入选的合法机会误报为 readme-opportunity-stale', () => {
+  const rows = [
+    { slug: 'opp-a', data: { gate: 'G2', 'opportunity-type': 'internship' } }
+  ];
+  const readmeText = [
+    '| 机会 | 主档 |',
+    '|---|---|',
+    '| A | [主档](opportunities/opp-a/record.md) |',
+    '| B | [主档](opportunities/opp-b/record.md) |'
+  ].join('\n');
+  const issues = auditRepositoryConsistency({
+    rows,
+    allSlugs: ['opp-a', 'opp-b'],
+    readmeText,
+    debriefNames: []
+  });
+  assert.equal(issues.some(i => i.code === 'readme-opportunity-stale'), false);
+  assert.equal(issues.some(i => i.code === 'readme-opportunity-missing'), false);
+});
+
+test('validateRepositoryLinks 放行指向被忽略 private-notes/ 的仓库内链接，仍拦截普通断链', async () => {
+  const temp = await mkdtemp(join(tmpdir(), 'workbench-links-private-'));
+  try {
+    await writeFile(join(temp, 'doc.md'), '[ok](private-notes/offers/example.md) [broken](missing-file.md)\n');
+    const result = await validateRepositoryLinks(temp);
+    assert.equal(result.errors.length, 1);
+    assert.match(result.errors[0], /missing-file\.md/);
+  } finally {
+    await rm(temp, { recursive: true, force: true });
+  }
+});
+
+test('resume/build.sh 机械卫生检查：拦缺样式表、todo 标签、残留槽位与本机路径，不拦数字和联系方式', async () => {
+  const temp = await mkdtemp(join(tmpdir(), 'workbench-resume-hygiene-'));
+  try {
+    const buildSh = await readFile(join(ROOT, 'resume/build.sh'), 'utf8');
+    // 抽取 build.sh 中的 perl 机械检查段并直接针对临时目录执行（零 Chrome 依赖）
+    const match = buildSh.match(/# 机械卫生检查[\s\S]*?perl -0e '([\s\S]*?)' "\$ROOT" "\$INPUT"/);
+    assert.ok(match, 'resume/build.sh 应包含机械卫生检查段');
+    const perlScript = match[1];
+    await mkdir(join(temp, 'styles'), { recursive: true });
+    await writeFile(join(temp, 'styles/minimal.css'), 'body{}\n');
+
+    const runCheck = async html => {
+      const htmlPath = join(temp, 'assembled.html');
+      await writeFile(htmlPath, html);
+      try {
+        await execFileAsync('perl', ['-0e', perlScript, temp, htmlPath]);
+        return { ok: true, stderr: '' };
+      } catch (error) {
+        return { ok: false, stderr: String(error.stderr ?? error.message) };
+      }
+    };
+
+    // 正常个人简历（含示例邮箱、数字指标、CSS 文件存在）应通过
+    const ok = await runCheck('<link rel="stylesheet" href="styles/minimal.css"><p>candidate@example.com 吞吐提升 2.4x</p>');
+    assert.equal(ok.ok, true, ok.stderr);
+
+    // 缺样式表应失败
+    const missingCss = await runCheck('<link rel="stylesheet" href="styles/missing.css"><p>ok</p>');
+    assert.equal(missingCss.ok, false);
+    assert.match(missingCss.stderr, /缺少样式表文件/);
+
+    // 未清理 <span class="todo"> 应失败
+    const todo = await runCheck('<link rel="stylesheet" href="styles/minimal.css"><span class="todo">待补</span>');
+    assert.equal(todo.ok, false);
+    assert.match(todo.stderr, /todo/);
+
+    // 残留模板槽位应失败
+    const slot = await runCheck('<link rel="stylesheet" href="styles/minimal.css"><p>{{LEFTOVER}}</p>');
+    assert.equal(slot.ok, false);
+    assert.match(slot.stderr, /模板槽位/);
+
+    // 本机路径（动态构造，避免源码触发公开扫描）应失败
+    const leakedPath = '/' + 'Users' + '/demo/secret.txt';
+    const leak = await runCheck(`<link rel="stylesheet" href="styles/minimal.css"><p>${leakedPath}</p>`);
+    assert.equal(leak.ok, false);
+    assert.match(leak.stderr, /本机绝对路径/);
+  } finally {
+    await rm(temp, { recursive: true, force: true });
+  }
 });

@@ -8,12 +8,27 @@ import { parseInterviewProcess, parseRoundSpecification, validateInterviewProces
 import { buildDashboardPayload, renderDashboardHtml, renderTerminalDashboard } from './dashboard.mjs';
 import { buildRetroPayload, renderMarkdownSnapshot, renderTerminalRetro } from './retro.mjs';
 import { quickDebrief, synchronizedOutcome } from './debrief-workflow.mjs';
+import { EXIT_AUDIT_STRICT, EXIT_RUNTIME, EXIT_USAGE, WorkbenchError } from './errors.mjs';
+import {
+  renderAgentAudit,
+  renderAgentBrief,
+  renderAgentContext,
+  renderAgentList,
+  renderAgentQueue,
+  renderSummaryAudit,
+  renderSummaryBrief,
+  renderSummaryContext,
+  renderSummaryList,
+  renderSummaryQueue
+} from './formatters.mjs';
 import {
   auditOpportunity,
   auditPayload,
   auditRepositoryConsistency,
   auditSeverityLabel,
+  buildBriefPayload,
   buildContextPayload,
+  filterOpportunityRows,
   loadRepositoryAuditInputs,
   validateContextCatalog,
   validateRepositoryLinks,
@@ -60,17 +75,43 @@ function option(name) {
   return value && !value.startsWith('--') ? value : undefined;
 }
 function has(name) { return args.includes(name); }
-function fail(message) { throw new Error(message); }
-function required(name) { const value = option(name); if (!value) fail(`缺少 ${name}`); return value; }
-function validateSlug(slug) { if (!/^[a-z0-9][a-z0-9-]{2,80}$/.test(slug)) fail(`slug 无效: ${slug}`); return slug; }
+function fail(message, code = 'invalid_request', extra = {}) { throw new WorkbenchError(code, message, extra); }
+function required(name) { const value = option(name); if (!value) fail(`缺少 ${name}`, 'missing_option'); return value; }
+function validateSlug(slug) { if (!/^[a-z0-9][a-z0-9-]{2,80}$/.test(slug)) fail(`slug 无效: ${slug}`, 'invalid_slug'); return slug; }
 function validateDate(value, field) {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) fail(`${field} 必须是 YYYY-MM-DD`);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) fail(`${field} 必须是 YYYY-MM-DD`, 'invalid_date');
   const [year, month, day] = value.split('-').map(Number); const parsed = new Date(Date.UTC(year, month - 1, day));
-  if (parsed.getUTCFullYear() !== year || parsed.getUTCMonth() !== month - 1 || parsed.getUTCDate() !== day) fail(`${field} 必须是有效的 YYYY-MM-DD 日期`);
+  if (parsed.getUTCFullYear() !== year || parsed.getUTCMonth() !== month - 1 || parsed.getUTCDate() !== day) fail(`${field} 必须是有效的 YYYY-MM-DD 日期`, 'invalid_date');
   return value;
 }
+function validateCycle(cycle) {
+  if (cycle && !/^\d{4}-(spring|autumn)$/.test(cycle)) fail('--cycle 必须是 YYYY-spring 或 YYYY-autumn', 'invalid_cycle');
+  return cycle;
+}
+function validateGateOption(gate) {
+  if (gate && !GATES.includes(gate)) fail(`--gate 必须是 ${GATES.join('|')} 之一`, 'invalid_gate');
+  return gate;
+}
+const READ_FORMATS = new Set(['summary', 'agent', 'json']);
+function resolveReadFormat(defaultFormat) {
+  const explicit = has('--format') ? option('--format') : undefined;
+  if (has('--format') && !explicit) fail('--format 缺少取值（summary|agent|json）', 'invalid_format');
+  if (explicit && !READ_FORMATS.has(explicit)) fail(`--format 必须是 summary、agent 或 json，收到: ${explicit}`, 'invalid_format');
+  if (has('--json') && explicit && explicit !== 'json') fail('--json 与 --format summary|agent 不能同时使用', 'conflicting_format');
+  const format = explicit ?? (has('--json') ? 'json' : defaultFormat);
+  const maxBytes = has('--max-bytes') ? parseIntegerOption('--max-bytes', undefined, 128, 1024 * 1024) : undefined;
+  if (maxBytes !== undefined && format === 'json') fail('--max-bytes 仅适用于 --format agent 或 summary，不能截断 JSON', 'invalid_option_combination');
+  return { format, maxBytes, explicitJson: explicit === 'json' };
+}
+function assertAllowedFlags(allowed) {
+  for (let i = 0; i < args.length; i += 1) {
+    const token = args[i];
+    if (!token.startsWith('--')) continue;
+    if (!allowed.has(token)) fail(`未知选项: ${token}`, 'unknown_option');
+  }
+}
 
-const COMMANDS = new Set(['new-opportunity', 'set-process', 'new-brief', 'new-questions', 'new-due-diligence', 'new-research-brief', 'new-debrief', 'new-material', 'new-resume-version', 'new-offer', 'schedule', 'reschedule', 'validate', 'list', 'gate', 'context', 'audit', 'queue', 'dashboard', 'retro', 'new-retro', 'record-outcome', 'set-gate', 'set-status']);
+const COMMANDS = new Set(['brief', 'new-opportunity', 'set-process', 'new-brief', 'new-questions', 'new-due-diligence', 'new-research-brief', 'new-debrief', 'new-material', 'new-resume-version', 'new-offer', 'schedule', 'reschedule', 'validate', 'list', 'gate', 'context', 'audit', 'queue', 'dashboard', 'retro', 'new-retro', 'record-outcome', 'set-gate', 'set-status']);
 
 function usage() {
   console.log(`用法：
@@ -87,10 +128,11 @@ function usage() {
   node scripts/workbench.mjs new-resume-version --id VERSION_ID --company NAME --role NAME --date YYYY-MM-DD
   node scripts/workbench.mjs new-offer --slug SLUG [--company NAME] [--role NAME] --date YYYY-MM-DD
   node scripts/workbench.mjs validate
-  node scripts/workbench.mjs list [--gate G0-G4] [--at ISO]
-  node scripts/workbench.mjs context [--scope opportunity|career|profile|all] [--slug SLUG | --match TEXT] [--at ISO] [--json]
-  node scripts/workbench.mjs audit [--gate G0-G4] [--at ISO] [--json] [--strict]
-  node scripts/workbench.mjs queue [--gate G0-G4] [--at ISO] [--json]
+  node scripts/workbench.mjs brief [--active] [--cycle YYYY-autumn|YYYY-spring] [--gate G0-G4] [--at ISO] [--format summary|agent|json] [--max-bytes N] [--json]
+  node scripts/workbench.mjs list [--active] [--cycle YYYY-autumn|YYYY-spring] [--gate G0-G4] [--at ISO] [--format summary|agent|json] [--max-bytes N] [--json]
+  node scripts/workbench.mjs context [--scope opportunity|career|profile|all] [--slug SLUG | --match TEXT] [--at ISO] [--format summary|agent|json] [--max-bytes N] [--json]
+  node scripts/workbench.mjs audit [--active] [--cycle YYYY-autumn|YYYY-spring] [--gate G0-G4] [--at ISO] [--format summary|agent|json] [--max-bytes N] [--json] [--strict]
+  node scripts/workbench.mjs queue [--cycle YYYY-autumn|YYYY-spring] [--gate G0-G4] [--at ISO] [--format summary|agent|json] [--max-bytes N] [--json]
   node scripts/workbench.mjs dashboard [--at ISO] [--window-days N] [--json] [--html] [--output PATH]
   node scripts/workbench.mjs retro [--cycle YYYY-autumn|YYYY-spring] [--type campus|internship|experienced] [--at ISO] [--json]
   node scripts/workbench.mjs new-retro --cycle YYYY-autumn|YYYY-spring [--type campus|internship|experienced] [--date YYYY-MM-DD]
@@ -280,12 +322,40 @@ async function main() {
     console.log(`✓ ${records.length} 份机会主档、${debriefs.length} 份复盘、${links.files} 份文档相对链接校验通过`);
     return;
   }
-  if (command === 'context') { const at = parseAt(option('--at')); const scope = option('--scope') ?? 'opportunity'; if (!CONTEXT_SCOPES.has(scope)) fail('--scope 必须是 opportunity、career、profile 或 all'); if (['career', 'profile'].includes(scope) && (option('--slug') || option('--match'))) fail(`--scope ${scope} 不接受 --slug 或 --match；具体机会请使用 --scope opportunity 或 --scope all`); const contextSlug = option('--slug') ? validateSlug(option('--slug')) : undefined; const payload = ['opportunity', 'all'].includes(scope) ? await buildContextPayload(scope, at, { slug: contextSlug, match: option('--match') }) : await buildContextPayload(scope, at); console.log(JSON.stringify(payload, null, 2)); return; }
+  if (command === 'brief') {
+    assertAllowedFlags(new Set(['--active', '--cycle', '--gate', '--at', '--format', '--max-bytes', '--json']));
+    const { format, maxBytes } = resolveReadFormat('summary');
+    const at = parseAt(option('--at'));
+    const gate = validateGateOption(option('--gate'));
+    const cycle = validateCycle(option('--cycle'));
+    const active = has('--active');
+    const allRows = await loadOpportunityRows(undefined, at);
+    const filteredRows = filterOpportunityRows(allRows, { gate, cycle, active });
+    const repositoryIssues = auditRepositoryConsistency({ rows: filteredRows, allSlugs: allRows.map(row => row.slug), ...(await loadRepositoryAuditInputs(filteredRows.map(row => row.slug))) });
+    const payload = buildBriefPayload(filteredRows, at, repositoryIssues, { active, cycle, gate });
+    if (format === 'json') console.log(JSON.stringify(payload, null, 2));
+    else if (format === 'agent') process.stdout.write(renderAgentBrief(payload, { maxBytes }));
+    else process.stdout.write(renderSummaryBrief(payload, { maxBytes }));
+    return;
+  }
+  if (command === 'context') {
+    assertAllowedFlags(new Set(['--scope', '--slug', '--match', '--at', '--format', '--max-bytes', '--json']));
+    const { format, maxBytes } = resolveReadFormat('json');
+    const at = parseAt(option('--at')); const scope = option('--scope') ?? 'opportunity';
+    if (!CONTEXT_SCOPES.has(scope)) fail('--scope 必须是 opportunity、career、profile 或 all', 'invalid_scope');
+    if (['career', 'profile'].includes(scope) && (option('--slug') || option('--match'))) fail(`--scope ${scope} 不接受 --slug 或 --match；具体机会请使用 --scope opportunity 或 --scope all`, 'invalid_context_selector');
+    const contextSlug = option('--slug') ? validateSlug(option('--slug')) : undefined;
+    const payload = ['opportunity', 'all'].includes(scope) ? await buildContextPayload(scope, at, { slug: contextSlug, match: option('--match') }) : await buildContextPayload(scope, at);
+    if (format === 'json') console.log(JSON.stringify(payload, null, 2));
+    else if (format === 'agent') process.stdout.write(renderAgentContext(payload, { maxBytes }));
+    else process.stdout.write(renderSummaryContext(payload, { maxBytes }));
+    return;
+  }
   if (command === 'dashboard') { const at = parseAt(option('--at')); const windowDays = parseIntegerOption('--window-days', 14, 1, 90); const rows = await loadOpportunityRows(option('--gate'), at); const payload = buildDashboardPayload(rows.map(row => ({ ...row, issues: auditOpportunity(row) })), at, windowDays); if (has('--json')) console.log(JSON.stringify(payload, null, 2)); else process.stdout.write(renderTerminalDashboard(payload)); if (has('--html')) { const output = await outputPath('private-notes/dashboard.html', option('--output')); await mkdir(dirname(output), { recursive: true }); await writeFile(output, renderDashboardHtml(payload)); console.error(`✓ HTML 看板已生成: ${repoRelative(output)}`); } return; }
   if (command === 'retro' || command === 'new-retro') {
     const cycle = command === 'new-retro' ? required('--cycle') : option('--cycle'); const type = option('--type');
-    if (cycle && !/^\d{4}-(spring|autumn)$/.test(cycle)) fail('--cycle 必须是 YYYY-spring 或 YYYY-autumn');
-    if (type && !['campus', 'internship', 'experienced'].includes(type)) fail('--type 必须是 campus、internship 或 experienced');
+    if (cycle && !/^\d{4}-(spring|autumn)$/.test(cycle)) fail('--cycle 必须是 YYYY-spring 或 YYYY-autumn', 'invalid_cycle');
+    if (type && !['campus', 'internship', 'experienced'].includes(type)) fail('--type 必须是 campus、internship 或 experienced', 'invalid_type');
     const at = parseAt(option('--at')); const payload = buildRetroPayload(await loadOpportunityRows(undefined, at), at, { cycle, type });
     if (command === 'retro') { if (has('--json')) console.log(JSON.stringify(payload, null, 2)); else process.stdout.write(renderTerminalRetro(payload)); return; }
     const retroDate = validateDate(option('--date') ?? defaultDate(), '--date'); const fileName = type ? `${cycle}-${type}.md` : `${cycle}.md`;
@@ -293,9 +363,71 @@ async function main() {
     if (payload.looseEnds.length) console.error(`⚠ 仍有 ${payload.looseEnds.length} 项未收尾；运行 retro --cycle ${cycle} 查看清单`);
     return;
   }
-  if (command === 'list') { const at = parseAt(option('--at')); const rows = await loadOpportunityRows(option('--gate'), at); console.log(`=== 机会总览 · ${rows.length} 个 ===`); for (const { slug, data, flags, runtime } of rows) { const marker = ['quick-brief.md', 'question-script.md', 'due-diligence.md', 'offer-decision.md'].map(name => `${name.replace('.md', '')}${flags[name] ? '✓' : '–'}`).join(' '); console.log(`${data.gate} | ${data.status} | ${slug}`); console.log(`    ${data.company} · ${data.role}`); if (data['next-action']) console.log(`    next: ${data['next-action']}`); console.log(`    时间状态: ${formatRuntime(runtime)}`); if (runtime.schedule) console.log(`    日程: ${runtime.schedule.file} | ${runtime.schedule.start.toISOString()} → ${runtime.schedule.end.toISOString()}`); console.log(`    动态待办: ${runtime.nextAction}`); if (runtime.debriefCount > 0) console.log(`    复盘: ${runtime.debriefCount} 份`); for (const warning of runtime.warnings) console.error(`⚠ ${slug} 日程输入：${warning}`); console.log(`    文档: ${marker}`); const calendarFile = await opportunityCalendarFile(slug); console.log(`    日历: ${calendarFile ? `${calendarFile} ✓` : '–'}`); } return; }
-  if (command === 'audit') { const at = parseAt(option('--at')); const rows = await loadOpportunityRows(option('--gate'), at); const repositoryIssues = auditRepositoryConsistency({ rows, ...(await loadRepositoryAuditInputs(rows.map(row => row.slug))) }); const payload = auditPayload(rows, at, repositoryIssues); if (has('--json')) console.log(JSON.stringify(payload, null, 2)); else { console.log(`=== 机会审计 · ${payload.total} 个 ===`); console.log(`统计：缺陷 ${payload.errors} · 注意 ${payload.warnings} · 提示 ${payload.infos}`); for (const opportunity of payload.opportunities) { const prefix = opportunity.issues.length ? opportunity.issues.map(issue => auditSeverityLabel(issue.severity)).join('、') : 'OK'; console.log(`[${prefix}] ${opportunity.slug} · ${opportunity.gate} · ${opportunity.status} · ${opportunity.timeState}`); for (const issue of opportunity.issues) console.log(`    - ${issue.message}`); } if (payload.repositoryIssues.length) { console.log('=== 仓库一致性 ==='); for (const issue of payload.repositoryIssues) console.log(`[${auditSeverityLabel(issue.severity)}] ${issue.code} · ${issue.message}`); } } if (has('--strict') && payload.errors > 0) process.exitCode = 2; return; }
-  if (command === 'queue') { const at = parseAt(option('--at')); const rows = (await loadOpportunityRows(option('--gate'), at)).filter(row => row.runtime.timeState !== 'resolved').sort((a, b) => runtimePriority(a.runtime) - runtimePriority(b.runtime) || runtimeScheduleKey(a.runtime) - runtimeScheduleKey(b.runtime)); if (has('--json')) console.log(JSON.stringify(rows.map(row => ({ slug: row.slug, company: row.data.company, role: row.data.role, gate: row.data.gate, status: row.data.status, timeState: row.runtime.timeState, nextAction: row.runtime.nextAction, schedule: row.runtime.schedule ? { file: row.runtime.schedule.file, start: row.runtime.schedule.start.toISOString(), end: row.runtime.schedule.end.toISOString() } : null, issues: auditOpportunity(row) })), null, 2)); else { console.log(`=== 下一步队列 · ${rows.length} 个 ===`); rows.forEach((row, index) => { console.log(`${index + 1}. ${row.slug} · ${formatRuntime(row.runtime)}`); console.log(`   ${row.data.company} · ${row.data.role}`); console.log(`   动态待办: ${row.runtime.nextAction}`); const issues = auditOpportunity(row); if (issues.length) console.log(`   审计提示: ${issues.map(issue => issue.message).join('；')}`); }); } return; }
+  if (command === 'list') {
+    assertAllowedFlags(new Set(['--active', '--cycle', '--gate', '--at', '--format', '--max-bytes', '--json']));
+    const { format, maxBytes } = resolveReadFormat('summary');
+    const at = parseAt(option('--at'));
+    const gate = validateGateOption(option('--gate'));
+    const cycle = validateCycle(option('--cycle'));
+    const active = has('--active');
+    const rows = filterOpportunityRows(await loadOpportunityRows(undefined, at), { gate, cycle, active });
+    if (format === 'json') {
+      const items = await Promise.all(rows.map(async ({ slug, data, flags, runtime }) => ({
+        slug, company: data.company, role: data.role, gate: data.gate, status: data.status,
+        opportunityType: data['opportunity-type'] || null, recruitingCycle: data['recruiting-cycle'] || null,
+        nextAction: data['next-action'] || '', timeState: runtime.timeState, dynamicNextAction: runtime.nextAction,
+        debriefCount: runtime.debriefCount, warnings: runtime.warnings,
+        schedule: runtime.schedule ? { file: runtime.schedule.file, start: runtime.schedule.start.toISOString(), end: runtime.schedule.end.toISOString() } : null,
+        documents: flags, calendarFile: await opportunityCalendarFile(slug)
+      })));
+      console.log(JSON.stringify(items, null, 2));
+      return;
+    }
+    if (format === 'agent') {
+      const filterLabel = [active ? 'active' : 'all', cycle, gate].filter(Boolean).join(',');
+      process.stdout.write(renderAgentList(rows, { filterLabel, maxBytes }));
+      return;
+    }
+    const calendarFiles = {};
+    for (const row of rows) {
+      for (const warning of row.runtime.warnings) console.error(`⚠ ${row.slug} 日程输入：${warning}`);
+      calendarFiles[row.slug] = await opportunityCalendarFile(row.slug);
+    }
+    process.stdout.write(renderSummaryList(rows, { formatRuntime, calendarFiles }));
+    return;
+  }
+  if (command === 'audit') {
+    assertAllowedFlags(new Set(['--active', '--cycle', '--gate', '--at', '--format', '--max-bytes', '--json', '--strict']));
+    const { format, maxBytes } = resolveReadFormat('summary');
+    const at = parseAt(option('--at'));
+    const gate = validateGateOption(option('--gate'));
+    const cycle = validateCycle(option('--cycle'));
+    const active = has('--active');
+    const allRows = await loadOpportunityRows(undefined, at);
+    const rows = filterOpportunityRows(allRows, { gate, cycle, active });
+    const repositoryIssues = auditRepositoryConsistency({ rows, allSlugs: allRows.map(row => row.slug), ...(await loadRepositoryAuditInputs(rows.map(row => row.slug))) });
+    const payload = auditPayload(rows, at, repositoryIssues);
+    if (format === 'json') console.log(JSON.stringify(payload, null, 2));
+    else if (format === 'agent') process.stdout.write(renderAgentAudit(payload, { maxBytes }));
+    else process.stdout.write(renderSummaryAudit(payload, { severityLabel: auditSeverityLabel }));
+    if (has('--strict') && payload.errors > 0) process.exitCode = EXIT_AUDIT_STRICT;
+    return;
+  }
+  if (command === 'queue') {
+    assertAllowedFlags(new Set(['--cycle', '--gate', '--at', '--format', '--max-bytes', '--json']));
+    const { format, maxBytes } = resolveReadFormat('summary');
+    const at = parseAt(option('--at'));
+    const gate = validateGateOption(option('--gate'));
+    const cycle = validateCycle(option('--cycle'));
+    const rows = filterOpportunityRows(await loadOpportunityRows(undefined, at), { gate, cycle })
+      .filter(row => row.runtime.timeState !== 'resolved')
+      .sort((a, b) => runtimePriority(a.runtime) - runtimePriority(b.runtime) || runtimeScheduleKey(a.runtime) - runtimeScheduleKey(b.runtime));
+    const items = rows.map(row => ({ slug: row.slug, company: row.data.company, role: row.data.role, gate: row.data.gate, status: row.data.status, timeState: row.runtime.timeState, nextAction: row.runtime.nextAction, schedule: row.runtime.schedule ? { file: row.runtime.schedule.file, start: row.runtime.schedule.start.toISOString(), end: row.runtime.schedule.end.toISOString() } : null, issues: auditOpportunity(row) }));
+    if (format === 'json') console.log(JSON.stringify(items, null, 2));
+    else if (format === 'agent') process.stdout.write(renderAgentQueue(items, { maxBytes }));
+    else process.stdout.write(renderSummaryQueue(rows, { formatRuntime, auditOpportunity }));
+    return;
+  }
   if (command === 'gate') { const targetSlug = validateSlug(required('--slug')); const at = parseAt(option('--at')); const recordPath = await requireOpportunity(targetSlug); const { data } = await readFrontmatter(recordPath); const flags = await opportunityDocFlags(targetSlug); const runtime = await deriveOpportunityRuntime(data, at); console.log(targetSlug); for (const field of RECORD_FIELDS) if (data[field] !== undefined && data[field] !== '') console.log(`  ${field}: ${data[field]}`); console.log(`  时间状态: ${formatRuntime(runtime)}`); if (runtime.schedule) console.log(`  日程: ${runtime.schedule.file} | ${runtime.schedule.start.toISOString()} → ${runtime.schedule.end.toISOString()}`); console.log(`  动态待办: ${runtime.nextAction}`); for (const warning of runtime.warnings) console.error(`⚠ ${targetSlug} 日程输入：${warning}`); console.log(`  文档: ${['quick-brief.md', 'question-script.md', 'due-diligence.md', 'offer-decision.md'].map(name => `${name.replace('.md', flags[name] ? '✓' : '–')}`).join(' ')}`); const linked = await opportunityDebriefs(targetSlug); console.log(`  复盘: ${linked.length ? linked.map(item => item.name).join(', ') : '（无）'}`); console.log(`  日历: ${await opportunityCalendarFile(targetSlug) ?? '（未建）'}`); return; }
   if (command === 'record-outcome') { const targetSlug = validateSlug(required('--slug')); const recordPath = await requireOpportunity(targetSlug); const updates = {}; const gateValue = option('--gate'); const statusValue = option('--status'); const resultValue = option('--result'); const stageValue = option('--stage'); const nextAction = option('--next-action'); if (gateValue !== undefined) { if (!GATES.includes(gateValue)) fail(`--gate 必须是 ${GATES.join('|')} 之一`); updates.gate = gateValue; } if (statusValue !== undefined) { if (!OPPORTUNITY_STATUSES.includes(statusValue)) fail(`--status 必须是受控词表之一（${OPPORTUNITY_STATUSES.join(' / ')}）`); updates.status = statusValue; } if (nextAction !== undefined) updates['next-action'] = nextAction; if (!resultValue && option('--debrief')) fail('--debrief 只能与 --result 一起使用'); if (resultValue !== undefined && !DEBRIEF_RESULTS.includes(resultValue)) fail(`--result 必须是受控词表之一（${DEBRIEF_RESULTS.join(' / ')}）`); if (!Object.keys(updates).length && resultValue === undefined) fail('record-outcome 至少需要 --gate、--status、--next-action 或 --result'); let debriefTarget = null; if (resultValue !== undefined) { if (has('--sync') && stageValue && !option('--debrief')) { const linked = (await opportunityDebriefs(targetSlug)).filter(item => item.data.stage === stageValue); if (linked.length === 1) debriefTarget = linked[0]; else fail('该轮复盘不唯一，请用 --debrief 指定文件'); } else debriefTarget = await findDebriefTarget(targetSlug, option('--debrief'), stageValue); } if (has('--sync') && stageValue && debriefTarget && debriefTarget.data.stage !== stageValue) fail('--stage 与指定复盘不一致'); if (has('--sync')) { console.log(JSON.stringify(await synchronizedOutcome({ slug: targetSlug, updates, target: debriefTarget, result: resultValue }), null, 2)); return; } if (Object.keys(updates).length) await updateRecordField(recordPath, updates); if (debriefTarget) await updateDebriefResult(debriefTarget.path, resultValue); return; }
   if (command === 'set-process') { const targetSlug = validateSlug(required('--slug')); const recordPath = await requireOpportunity(targetSlug); const { content, data } = await readFrontmatter(recordPath); const type = option('--type') ?? option('--opportunity-type') ?? data['opportunity-type']; const cycle = option('--cycle') ?? option('--recruiting-cycle') ?? data['recruiting-cycle'] ?? ''; const source = option('--source') ?? data['interview-process-source']; const asOf = option('--as-of') ?? data['interview-process-as-of'] ?? defaultDate(); if (!type) fail('set-process 必须设置 --type'); if (!source) fail('set-process 必须设置 --source'); validateDate(asOf, '--as-of'); const rounds = []; for (let index = 0; index < args.length; index += 1) if (args[index] === '--round' && args[index + 1]) rounds.push(parseRoundSpecification(args[index + 1])); const nextData = { ...data, 'opportunity-type': type, 'recruiting-cycle': cycle, 'interview-process-source': source, 'interview-process-as-of': asOf, 'interview-process': rounds.length ? JSON.stringify(rounds) : has('--clear-rounds') ? '' : (data['interview-process'] ?? '') }; const errors = validateInterviewProcess(nextData); if (errors.length) fail(`面试流程无效：${errors.join('；')}`); const rendered = renderRecordUpdate(content, data, nextData); await writeFile(recordPath, rendered.content); const processIds = parseInterviewProcess(nextData).steps.map(step => step.id); console.log(`${recordPath}: interview-process=${processIds.join(' → ') || '待确认'}，updated-at=${rendered.data['updated-at']}`); return; }
@@ -339,4 +471,16 @@ async function main() {
   if (command === 'new-offer') { const offerDate = date(); await renderTemplate(join(templateDir, 'offer-decision.md'), join(opportunityDir(opportunitySlug), 'offer-decision.md'), { COMPANY: company, ROLE: role, DATE: offerDate, RECORD_PATH: recordPathRef }, force); return; }
   fail(`未知命令: ${command}`);
 }
-main().catch(error => { console.error(`${error.name}: ${error.message}`); process.exitCode = 1; });
+main().catch(error => {
+  const explicitJson = args.includes('--format') && option('--format') === 'json';
+  const exitCode = error instanceof WorkbenchError ? error.exitCode : EXIT_RUNTIME;
+  if (explicitJson) {
+    const payload = error instanceof WorkbenchError
+      ? error.toJson()
+      : { ok: false, error_code: 'runtime_error', error: error.message, suggestions: [] };
+    console.error(JSON.stringify(payload));
+  } else {
+    console.error(`${error.name}: ${error.message}`);
+  }
+  process.exitCode = exitCode;
+});
