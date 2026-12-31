@@ -77,7 +77,7 @@ body{
 .name{ font-size:20.5pt; font-weight:600; letter-spacing:.02em; margin:0 0 1.1mm; }
 .headline{ color:var(--ink); font-size:10pt; font-weight:600; letter-spacing:.02em; margin-bottom:.9mm; }
 /* 亮点条：头部第一屏的三个最强事实信号 */
-.strip{ font-size:9.2pt; color:var(--text); margin-bottom:1.2mm; }
+.strip{ font-size:10.5pt; color:var(--ink); font-weight:600; letter-spacing:.02em; margin-bottom:1.2mm; }
 .strip .dot{ color:var(--ink); margin:0 .45em; }
 .contact{ color:var(--muted); font-size:9pt; }
 .contact a{ color:var(--ink); text-decoration:none; }
@@ -136,9 +136,44 @@ body.with-photo .sheet-first .portrait{
 .repo-link{ font-size:9.2pt; margin:0 0 1mm; }
 .repo-link a{ color:var(--ink); text-decoration:none; display:inline-flex; align-items:center; gap:.35em; }
 .repo-icon{ width:1em; height:1em; fill:currentColor; flex:none; }
-.entry-sub a{ color:var(--ink); text-decoration:none; }
+.entry-sub a,
+ul.bullets a,
+.award a{ color:var(--ink); text-decoration:none; }
+.entry-sub a:hover,
+ul.bullets a:hover,
+.award a:hover{ text-decoration:underline; }
 ul.bullets{ margin:1.2mm 0 0; padding-left:4.3mm; }
 ul.bullets li{ margin:1mm 0; }
+.oss-group{ margin-top:1.8mm; }
+.oss-group:first-of-type{ margin-top:.8mm; }
+.oss-title{ font-size:10.3pt; font-weight:600; color:var(--text); margin:0 0 .35mm; letter-spacing:.01em; }
+.oss-group ul.bullets{ margin-top:.25mm; }
+.oss-group ul.bullets li{ margin:.65mm 0; }
+.pr-tag{
+  display:inline-flex;
+  align-items:center;
+  gap:.28em;
+  font-family:var(--mono);
+  font-size:7.6pt;
+  line-height:1.25;
+  padding:.12mm 1.4mm .18mm 1.2mm;
+  margin:0 .48em 0 .35em;
+  border-radius:999px;
+  vertical-align:-.06em;
+  white-space:nowrap;
+  letter-spacing:.01em;
+}
+.pr-ico{ width:.92em; height:.92em; fill:currentColor; flex:none; }
+.pr-tag.merged{
+  color:#6e40c9;
+  background:#f5f0ff;
+  border:1px solid #dfd2fa;
+}
+.pr-tag.open{
+  color:#1a7f37;
+  background:#eefaf2;
+  border:1px solid #c3e8ce;
+}
 .mono{ font-family:var(--mono); font-size:.94em; }
 .metric{ white-space:nowrap; }
 /* 内联图标：随文字颜色与字号，仅用于联系方式与仓库链接 */
@@ -149,6 +184,8 @@ ul.bullets li{ margin:1mm 0; }
 .kv{ display:grid; grid-template-columns:max-content 1fr; gap:.6mm 3mm; font-size:9.5pt; margin:1mm 0 0; }
 .kv dt{ color:var(--ink); font-weight:600; }
 .kv dd{ margin:0; }
+.kv dd a{ color:var(--ink); text-decoration:none; }
+.kv dd a:hover{ text-decoration:underline; }
 
 /* ---------- 奖项行 ---------- */
 .award{ display:flex; justify-content:space-between; gap:3mm; margin:.6mm 0; font-size:9.5pt; }
