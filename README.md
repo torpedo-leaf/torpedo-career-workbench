@@ -103,7 +103,8 @@ bash resume/build.sh --photo
 
 | 位置 | 用途 |
 |---|---|
-| [AGENTS.md](AGENTS.md) | Agent 协作协议、受控字段、Gate 与检查要求 |
+| [AGENTS.md](AGENTS.md) | Agent 常驻协作协议、路由入口与硬红线 |
+| [docs/architecture.md](docs/architecture.md) / [docs/agent-guide.md](docs/agent-guide.md) | Gate / 受控词表 / 文档边界与 Agent-First CLI 错误/预算契约 |
 | [INTAKE.md](INTAKE.md) / [INVENTORY.md](INVENTORY.md) | 素材准入与事实总账 |
 | [interview-prep/](interview-prep/README.md) | 机会、复盘、准备和尽调模板 |
 | [career-thinking/](career-thinking/README.md) | 长期偏好、选择标准和判断修订 |

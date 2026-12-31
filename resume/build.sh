@@ -117,6 +117,35 @@ else
   INPUT="$ASSEMBLED"
 fi
 
+# 机械卫生检查（只拦确定的事故：丢失样式表、本机路径、私钥/令牌、残留槽位、未清理 todo 标签；
+# 不检查个人联系方式，也不干预本人决定的简历内容、数字与口径）。
+perl -0e '
+  my ($root, $file) = @ARGV;
+  open my $fh, "<", $file or die "无法读取组装 HTML：$file: $!\n";
+  local $/;
+  my $html = <$fh>;
+  my @issues;
+  while ($html =~ /<link\b([^>]*)>/gi) {
+    my $attrs = $1;
+    next unless $attrs =~ /\brel=["\x27]stylesheet["\x27]/i;
+    next unless $attrs =~ /\bhref=["\x27]([^"\x27]+)["\x27]/i;
+    my $href = $1;
+    next if $href =~ m{^(?:https?:|//|data:)}i;
+    push @issues, "缺少样式表文件：$href" unless -f "$root/$href";
+  }
+  my $mac_user = "/" . "Users" . "/";
+  my $win_user = "[A-Za-z]:\\\\" . "Users" . "\\\\";
+  my $priv_key = "-----" . "BEGIN (?:[A-Z ]+ )?" . "PRIVATE KEY" . "-----";
+  my $token_re = "\\b(?:" . "gh" . "[pousr]_[A-Za-z0-9]{20,}|" . "sk" . "-[A-Za-z0-9_-]{20,})\\b";
+  push @issues, "组装 HTML 包含本机绝对路径" if $html =~ /\Q$mac_user\E|$win_user/;
+  push @issues, "组装 HTML 包含原始私钥或凭据令牌" if $html =~ /$priv_key|$token_re/;
+  push @issues, "组装 HTML 残留未替换模板槽位" if $html =~ /\{\{[A-Za-z0-9_-]+\}\}/;
+  push @issues, "组装 HTML 仍含未清理的 <span class=\"todo\"> 占位标记" if $html =~ /<span\b[^>]*class=["\x27][^"\x27]*\btodo\b[^"\x27]*["\x27]/i;
+  if (@issues) {
+    die join("\n", map { "✗ 简历机械检查失败：$_" } @issues) . "\n";
+  }
+' "$ROOT" "$INPUT"
+
 # 框架内置布局探针：正文超出任一固定 sheet 时，构建失败而不是静默裁切。
 DOM="$(run_chrome --dump-dom "file://$INPUT" 2>/dev/null || true)"
 if printf '%s' "$DOM" | perl -0e '

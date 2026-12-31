@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 仓库验证入口。命令集来自 AGENTS.md §8；改完代码跑 `bash scripts/verify.sh`。
+# 仓库验证入口；改完代码跑 `bash scripts/verify.sh`。
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
 
@@ -14,13 +14,15 @@ for f in \
   scripts/calendar.mjs \
   scripts/jd-intake.mjs \
   scripts/retro.mjs \
-  scripts/debrief-workflow.mjs
+  scripts/debrief-workflow.mjs \
+  scripts/errors.mjs \
+  scripts/formatters.mjs
 do
   node --check "$f" || fail=1
 done
 
 echo "== node --test =="
-node --test scripts/workbench.test.mjs || fail=1
+node --test scripts/workbench.test.mjs scripts/architecture-boundaries.test.mjs || fail=1
 
 echo "== workbench validate =="
 node scripts/workbench.mjs validate || fail=1

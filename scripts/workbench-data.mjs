@@ -2,7 +2,8 @@ import { access, mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { deriveInterviewPipeline, normalizeInterviewEvents, validateInterviewProcess } from './interview-process.mjs';
+import { deriveInterviewPipeline, NEGATIVE_TERMINAL_STATUSES, normalizeInterviewEvents, validateInterviewProcess } from './interview-process.mjs';
+import { suggestSlugs, WorkbenchError } from './errors.mjs';
 
 export const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 export const CONTEXT_CATALOG = join(ROOT, 'context', 'index.json');
@@ -97,10 +98,25 @@ export async function updateDebriefResult(debriefPath, result) {
 
 export function opportunityDir(slug) { return join(ROOT, 'interview-prep', 'opportunities', slug); }
 
+export async function listOpportunitySlugs() {
+  try {
+    return (await readdir(join(ROOT, 'interview-prep', 'opportunities'), { withFileTypes: true }))
+      .filter(entry => entry.isDirectory())
+      .map(entry => entry.name)
+      .sort();
+  } catch (error) { if (error.code === 'ENOENT') return []; throw error; }
+}
+
 export async function requireOpportunity(slug) {
   const recordPath = join(opportunityDir(slug), 'record.md');
   try { await access(recordPath, constants.F_OK); }
-  catch (error) { if (error.code === 'ENOENT') throw new Error(`找不到机会主档: ${recordPath}；请先运行 new-opportunity`); throw error; }
+  catch (error) {
+    if (error.code === 'ENOENT') {
+      const suggestions = suggestSlugs(slug, await listOpportunitySlugs());
+      throw new WorkbenchError('opportunity_not_found', `找不到机会主档: ${recordPath}；请先运行 new-opportunity`, { suggestions });
+    }
+    throw error;
+  }
   return recordPath;
 }
 
@@ -138,16 +154,25 @@ export async function opportunityCalendarEvents(slug) {
   return { events, warnings };
 }
 
-export async function opportunityDebriefs(slug) {
+export async function loadAllDebriefsByOpportunity() {
+  const grouped = new Map();
   let entries;
   try { entries = await readdir(join(ROOT, 'interview-prep', 'debriefs')); }
-  catch (error) { if (error.code === 'ENOENT') return []; throw error; }
-  const debriefs = [];
+  catch (error) { if (error.code === 'ENOENT') return grouped; throw error; }
   for (const name of entries.filter(entry => entry.endsWith('.md')).sort()) {
-    const path = join(ROOT, 'interview-prep', 'debriefs', name); const { data } = await readFrontmatter(path);
-    if (data?.opportunity === slug) debriefs.push({ name, path, data });
+    const path = join(ROOT, 'interview-prep', 'debriefs', name);
+    const { data } = await readFrontmatter(path);
+    const opp = data?.opportunity;
+    if (!opp) continue;
+    if (!grouped.has(opp)) grouped.set(opp, []);
+    grouped.get(opp).push({ name, path, data });
   }
-  return debriefs;
+  return grouped;
+}
+
+export async function opportunityDebriefs(slug) {
+  const grouped = await loadAllDebriefsByOpportunity();
+  return grouped.get(slug) ?? [];
 }
 
 export function parseAt(value) {
@@ -184,14 +209,31 @@ export function formatRuntime(runtime) {
   return `${runtime.timeState}（${labels[runtime.timeState] ?? '未知'}）`;
 }
 
+export function classifyOpportunity(row) {
+  if (row.data.status === 'Offer') return 'offer';
+  if (row.data.gate === 'G4' || NEGATIVE_TERMINAL_STATUSES.has(row.data.status)) return 'closed';
+  return 'active';
+}
+
+export function filterOpportunityRows(rows, { gate, cycle, active } = {}) {
+  return rows.filter(row => {
+    if (gate && row.data.gate !== gate) return false;
+    if (cycle && row.data['recruiting-cycle'] !== cycle) return false;
+    if (active && classifyOpportunity(row) === 'closed') return false;
+    return true;
+  });
+}
+
 export async function loadOpportunityRows(gateFilter, at) {
   const root = join(ROOT, 'interview-prep', 'opportunities');
-  const slugs = (await readdir(root, { withFileTypes: true })).filter(entry => entry.isDirectory()).map(entry => entry.name).sort(); const rows = [];
+  const slugs = (await readdir(root, { withFileTypes: true })).filter(entry => entry.isDirectory()).map(entry => entry.name).sort();
+  const debriefsByOpp = await loadAllDebriefsByOpportunity();
+  const rows = [];
   for (const slug of slugs) {
     const recordPath = join(root, slug, 'record.md'); let content; let data;
     try { ({ content, data } = await readFrontmatter(recordPath)); } catch (error) { if (error.code === 'ENOENT') continue; throw error; }
     if (!data || (gateFilter && data.gate !== gateFilter)) continue;
-    const flags = await opportunityDocFlags(slug); const calendar = await opportunityCalendarEvents(slug); const debriefs = await opportunityDebriefs(slug); const events = normalizeInterviewEvents(data, calendar.events); const normalizedCalendar = { ...calendar, events };
+    const flags = await opportunityDocFlags(slug); const calendar = await opportunityCalendarEvents(slug); const debriefs = debriefsByOpp.get(slug) ?? []; const events = normalizeInterviewEvents(data, calendar.events); const normalizedCalendar = { ...calendar, events };
     const runtime = await deriveOpportunityRuntime(data, at, normalizedCalendar, debriefs); const pipeline = deriveInterviewPipeline(data, events, debriefs, at);
     rows.push({ slug, recordPath, content, data, flags, runtime, pipeline, events, debriefs });
   }
@@ -299,7 +341,88 @@ async function markdownFiles(dir, acc = []) {
   return acc;
 }
 
+export function buildBriefPayload(filteredRows, at, repositoryIssues = [], filter = {}) {
+  const classified = filteredRows.map(row => ({ row, kind: classifyOpportunity(row), issues: auditOpportunity(row) }));
+  const activeRows = classified
+    .filter(item => item.kind === 'active')
+    .sort((a, b) => runtimePriority(a.row.runtime) - runtimePriority(b.row.runtime) || runtimeScheduleKey(a.row.runtime) - runtimeScheduleKey(b.row.runtime) || a.row.slug.localeCompare(b.row.slug));
+  const offerRows = classified
+    .filter(item => item.kind === 'offer')
+    .sort((a, b) => a.row.slug.localeCompare(b.row.slug));
+  const attention = [];
+  for (const { row, issues } of [...activeRows, ...offerRows]) {
+    const reasons = [];
+    if (['elapsed_needs_debrief', 'outcome_recorded', 'in_progress'].includes(row.runtime.timeState)) reasons.push(row.runtime.nextAction);
+    for (const issue of issues.filter(i => i.severity === 'error')) reasons.push(`[error:${issue.code}] ${issue.message}`);
+    if (reasons.length) {
+      attention.push({
+        slug: row.slug,
+        company: row.data.company,
+        role: row.data.role,
+        gate: row.data.gate,
+        status: row.data.status,
+        timeState: row.runtime.timeState,
+        recordPath: repoRelative(row.recordPath),
+        reasons
+      });
+    }
+  }
+  const upcoming = activeRows
+    .flatMap(({ row }) => (row.events ?? [])
+      .filter(event => event.end > at)
+      .map(event => ({
+        slug: row.slug,
+        company: row.data.company,
+        role: row.data.role,
+        stage: event.stage,
+        start: event.start.toISOString(),
+        end: event.end.toISOString(),
+        recordPath: repoRelative(row.recordPath)
+      })))
+    .sort((a, b) => a.start.localeCompare(b.start));
+  const allIssues = [...classified.flatMap(item => item.issues), ...repositoryIssues];
+  return {
+    generatedAt: at.toISOString(),
+    filter: { active: Boolean(filter.active), cycle: filter.cycle ?? null, gate: filter.gate ?? null },
+    summary: {
+      total: filteredRows.length,
+      active: activeRows.length,
+      offers: offerRows.length,
+      upcoming: upcoming.length,
+      auditErrors: allIssues.filter(i => i.severity === 'error').length,
+      auditWarnings: allIssues.filter(i => i.severity === 'warning').length
+    },
+    attention,
+    upcoming,
+    active: activeRows.map(({ row, issues }) => ({
+      slug: row.slug,
+      company: row.data.company,
+      role: row.data.role,
+      gate: row.data.gate,
+      status: row.data.status,
+      recruitingCycle: row.data['recruiting-cycle'] || null,
+      timeState: row.runtime.timeState,
+      nextAction: row.data['next-action'] || row.runtime.nextAction,
+      recordPath: repoRelative(row.recordPath),
+      issues
+    })),
+    offers: offerRows.map(({ row, issues }) => ({
+      slug: row.slug,
+      company: row.data.company,
+      role: row.data.role,
+      gate: row.data.gate,
+      status: row.data.status,
+      recruitingCycle: row.data['recruiting-cycle'] || null,
+      recordPath: repoRelative(row.recordPath),
+      offerDecisionPath: row.flags['offer-decision.md'] ? repoRelative(join(opportunityDir(row.slug), 'offer-decision.md')) : null,
+      issues
+    })),
+    repositoryIssues
+  };
+}
+
 // 文档间的相对链接是硬不变量：断了就是错了，所以放在 validate 而不是 audit。
+// 指向被忽略目录 private-notes/ 的仓库内相对链接不强制要求在干净 worktree 落盘存在。
 export async function validateRepositoryLinks(root = ROOT) {
   const errors = [];
   const files = await markdownFiles(root);
@@ -307,6 +430,8 @@ export async function validateRepositoryLinks(root = ROOT) {
     const text = await readFile(file, 'utf8');
     for (const target of relativeLinkTargets(text)) {
       const absolute = target.startsWith('/') ? join(root, target) : resolve(dirname(file), target);
+      const relTarget = relative(root, absolute).split('\\').join('/');
+      if (relTarget === 'private-notes' || relTarget.startsWith('private-notes/')) continue;
       try { await access(absolute, constants.F_OK); }
       catch { errors.push(`${repoRelative(file)}: 相对链接指向不存在的路径 ${target}`); }
     }
@@ -332,17 +457,18 @@ export function readmeIndexLinks(text) {
 }
 
 // 仓库级一致性：手维护的散文约束里唯一能被机械判定的那一部分。
-export function auditRepositoryConsistency({ rows, readmeText, debriefNames, quickBriefGates = {} }) {
+// 当传入过滤后的 rows 时，须同时提供完整 allSlugs，避免把被筛选掉的合法机会误报为 stale。
+export function auditRepositoryConsistency({ rows, allSlugs = null, readmeText, debriefNames, quickBriefGates = {} }) {
   const issues = [];
   for (const row of rows) {
     const gateLine = quickBriefGates[row.slug];
     if (gateLine && !gateLine.includes(row.data.gate)) issues.push(auditIssue('error', 'quick-brief-gate-drift', `${row.slug}: quick-brief.md「当前 Gate」写「${gateLine}」，与主档 ${row.data.gate} 不一致`));
   }
   const indexed = readmeIndexLinks(readmeText);
-  const slugs = new Set(rows.map(row => row.slug));
-  const missingIndex = rows.filter(row => !indexed.opportunities.has(row.slug)).map(row => row.slug);
+  const fullSlugs = allSlugs ? new Set(allSlugs) : new Set(rows.map(row => row.slug));
+  const missingIndex = [...fullSlugs].filter(slug => !indexed.opportunities.has(slug)).sort();
   if (missingIndex.length) issues.push(auditIssue('warning', 'readme-opportunity-missing', `${README_INDEX_PATH} 岗位机会表缺 ${missingIndex.length} 个机会行：${missingIndex.join('、')}`));
-  const staleIndex = [...indexed.opportunities].filter(slug => !slugs.has(slug));
+  const staleIndex = [...indexed.opportunities].filter(slug => !fullSlugs.has(slug));
   if (staleIndex.length) issues.push(auditIssue('warning', 'readme-opportunity-stale', `${README_INDEX_PATH} 列出的机会目录不存在：${staleIndex.join('、')}`));
   const known = new Set(debriefNames);
   const missingDebriefs = debriefNames.filter(name => !indexed.debriefs.has(name));
@@ -382,15 +508,17 @@ export async function buildContextPayload(scope, at, selector = {}) {
     return { scope: 'all', scopes: { opportunity, career: staticContextPayload(catalog, 'career'), profile: staticContextPayload(catalog, 'profile') } };
   }
   const { slug, match } = selector;
-  if (Boolean(slug) === Boolean(match)) throw new Error('context 必须且只能提供 --slug 或 --match');
+  if (Boolean(slug) === Boolean(match)) throw new WorkbenchError('invalid_context_selector', 'context 必须且只能提供 --slug 或 --match');
   let row;
   if (slug) {
     const safeSlug = slug;
     const recordPath = await requireOpportunity(safeSlug); const { content, data } = await readFrontmatter(recordPath); const flags = await opportunityDocFlags(safeSlug); const calendar = await opportunityCalendarEvents(safeSlug); const debriefs = await opportunityDebriefs(safeSlug); const events = normalizeInterviewEvents(data, calendar.events);
     row = { slug: safeSlug, recordPath, content, data, flags, debriefs, events, runtime: await deriveOpportunityRuntime(data, at, { ...calendar, events }, debriefs), pipeline: deriveInterviewPipeline(data, events, debriefs, at) };
   } else {
-    const needle = match.trim().toLocaleLowerCase('zh-CN'); if (!needle) throw new Error('--match 不能为空'); const rows = await loadOpportunityRows(undefined, at); const values = item => [item.slug, item.data.company, item.data.role, `${item.data.company} ${item.data.role}`].map(value => value.toLocaleLowerCase('zh-CN')); const exact = rows.filter(item => values(item).includes(needle)); const matches = exact.length > 0 ? exact : rows.filter(item => values(item).some(value => value.includes(needle)));
-    if (matches.length === 0) throw new Error(`--match 没有匹配到机会: ${match}`); if (matches.length > 1) throw new Error(`--match 匹配多个机会，请改用 --slug：${matches.map(item => item.slug).join('、')}`); row = matches[0];
+    const needle = match.trim().toLocaleLowerCase('zh-CN'); if (!needle) throw new WorkbenchError('invalid_argument', '--match 不能为空'); const rows = await loadOpportunityRows(undefined, at); const values = item => [item.slug, item.data.company, item.data.role, `${item.data.company} ${item.data.role}`].map(value => value.toLocaleLowerCase('zh-CN')); const exact = rows.filter(item => values(item).includes(needle)); const matches = exact.length > 0 ? exact : rows.filter(item => values(item).some(value => value.includes(needle)));
+    if (matches.length === 0) throw new WorkbenchError('match_not_found', `--match 没有匹配到机会: ${match}`, { suggestions: suggestSlugs(match, rows.map(item => item.slug)) });
+    if (matches.length > 1) throw new WorkbenchError('ambiguous_match', `--match 匹配多个机会，请改用 --slug：${matches.map(item => item.slug).join('、')}`, { suggestions: matches.map(item => item.slug) });
+    row = matches[0];
   }
   const { slug: rowSlug, data, content, flags, runtime, recordPath, debriefs } = row; const dir = opportunityDir(rowSlug); const entries = await readdir(dir, { withFileTypes: true }); const opportunityDocs = entries.filter(entry => entry.isFile() && entry.name.endsWith('.md')).map(entry => entry.name).sort(); const duePath = join(dir, 'due-diligence.md'); const dueContent = flags['due-diligence.md'] ? await readFile(duePath, 'utf8') : null; const evidenceSources = []; if (hasFilledG1Summary(content)) evidenceSources.push(repoRelative(recordPath)); if (hasFilledDueDiligence(dueContent)) evidenceSources.push(repoRelative(duePath));
   const requiredDocs = [{ path: repoRelative(recordPath), reason: '规范机会主档：身份、Gate、状态、岗位模型和事实边界' }]; const onDemandDocs = []; if (flags['due-diligence.md']) requiredDocs.push({ path: repoRelative(duePath), reason: '本地 G1 公司 / JD 尽调与来源边界；不得在未读时重复外部研究' }); for (const debrief of debriefs) requiredDocs.push({ path: repoRelative(debrief.path), reason: `已发生面试的现场证据：${debrief.data.date} · ${debrief.data.stage} · ${debrief.data.result}` }); if (flags['offer-decision.md']) requiredDocs.push({ path: repoRelative(join(dir, 'offer-decision.md')), reason: 'Offer 条件、雇佣核验与候选人决策边界' }); for (const name of opportunityDocs) { const path = repoRelative(join(dir, name)); if (!requiredDocs.some(doc => doc.path === path) && name !== 'record.md') onDemandDocs.push({ path, reason: '机会执行材料：按当前任务需要读取' }); } onDemandDocs.push({ path: 'INVENTORY.md', reason: '个人事实与能力边界；涉及匹配或项目表述时读取' });
