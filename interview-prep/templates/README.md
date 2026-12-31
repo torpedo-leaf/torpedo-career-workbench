@@ -36,7 +36,7 @@
 
 ## 元数据合同（frontmatter）
 
-状态与标识字段的唯一权威、字段清单与受控词表（`record.md` / `debrief.md` frontmatter、`opportunity-type` / `recruiting-cycle` / `interview-process` / `gate` / `status`）见 [`../../AGENTS.md`](../../AGENTS.md) §5「受控词表与元数据合同」；本节只登记脚本入口，不重复字段表。脚本只读 / 写 frontmatter，状态流转用命令：
+状态与标识字段的唯一权威、字段清单与受控词表（`record.md` / `debrief.md` frontmatter、`opportunity-type` / `recruiting-cycle` / `interview-process` / `gate` / `status`）见 [`../../docs/architecture.md`](../../docs/architecture.md) §2「受控词表与元数据合同」；本节只登记脚本入口，不重复字段表。脚本只读 / 写 frontmatter，状态流转用命令：
 
 ```bash
 node scripts/workbench.mjs validate
@@ -131,7 +131,7 @@ node scripts/calendar.mjs delete --calendar 工作 --uid EVENT_UID --confirm
 
 ## 文档边界
 
-各工作台文档的边界定义（`record.md` / `due-diligence.md` / `debrief.md` / `quick-brief.md` / `question-script.md` / `offer-decision.md`）见 [`../../AGENTS.md`](../../AGENTS.md) §6「文档边界」，本节不再逐条重述。本目录额外纪律只有一条：`offer-decision.md` 是候选人决策材料，不把公司宣传直接当事实。
+各工作台文档的边界定义（`record.md` / `due-diligence.md` / `debrief.md` / `quick-brief.md` / `question-script.md` / `offer-decision.md`）见 [`../../docs/architecture.md`](../../docs/architecture.md) §3「文档边界」，本节不再逐条重述。本目录额外纪律只有一条：`offer-decision.md` 是候选人决策材料，不把公司宣传直接当事实。
 
 ## 面试后最小路径
 
