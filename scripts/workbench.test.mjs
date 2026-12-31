@@ -1053,9 +1053,9 @@ test('Agent-First CLI：brief、--active/--cycle、--format agent 与 UTF-8 安�
   const dirs = [activeSlug, offerSlug, closedSlug].map(s => join(ROOT, 'interview-prep/opportunities', s));
   try {
     for (const [slug, company, type, cycle] of [
-      [activeSlug, '活跃科技', 'internship', '2027-spring'],
-      [offerSlug, '录用科技', 'campus', '2027-spring'],
-      [closedSlug, '关闭科技', 'internship', '2026-autumn']
+      [activeSlug, '活跃科技', 'internship', '2099-spring'],
+      [offerSlug, '录用科技', 'campus', '2099-spring'],
+      [closedSlug, '关闭科技', 'internship', '2098-autumn']
     ]) {
       assert.equal((await run(WORKBENCH, ['new-opportunity', '--slug', slug, '--company', company, '--role', '推理工程师', '--type', type, '--cycle', cycle])).code, 0);
     }
@@ -1064,7 +1064,7 @@ test('Agent-First CLI：brief、--active/--cycle、--format agent 与 UTF-8 安�
     assert.equal((await run(WORKBENCH, ['set-gate', '--slug', closedSlug, '--gate', 'G4'])).code, 0);
     assert.equal((await run(WORKBENCH, ['set-status', '--slug', closedSlug, '--status', '未通过'])).code, 0);
 
-    const briefJson = await run(WORKBENCH, ['brief', '--active', '--cycle', '2027-spring', '--format', 'json']);
+    const briefJson = await run(WORKBENCH, ['brief', '--active', '--cycle', '2099-spring', '--format', 'json']);
     assert.equal(briefJson.code, 0, briefJson.stderr);
     const payload = JSON.parse(briefJson.stdout);
     assert.equal(payload.summary.active, 1);
@@ -1072,7 +1072,7 @@ test('Agent-First CLI：brief、--active/--cycle、--format agent 与 UTF-8 安�
     assert.equal(payload.active[0].slug, activeSlug);
     assert.equal(payload.offers[0].slug, offerSlug);
 
-    const briefAgent = await run(WORKBENCH, ['brief', '--active', '--cycle', '2027-spring', '--format', 'agent']);
+    const briefAgent = await run(WORKBENCH, ['brief', '--active', '--cycle', '2099-spring', '--format', 'agent']);
     assert.equal(briefAgent.code, 0, briefAgent.stderr);
     assert.match(briefAgent.stdout, /## Active Opportunities/);
     assert.match(briefAgent.stdout, /## Offers/);
@@ -1086,7 +1086,7 @@ test('Agent-First CLI：brief、--active/--cycle、--format agent 与 UTF-8 安�
     assert.match(ctxAgent.stdout, /external_research:/);
     assert.match(ctxAgent.stdout, /truncated:/);
 
-    const listJson = await run(WORKBENCH, ['list', '--active', '--cycle', '2027-spring', '--format', 'json']);
+    const listJson = await run(WORKBENCH, ['list', '--active', '--cycle', '2099-spring', '--format', 'json']);
     assert.equal(listJson.code, 0, listJson.stderr);
     const listed = JSON.parse(listJson.stdout);
     assert.deepEqual(listed.map(item => item.slug).sort(), [activeSlug, offerSlug].sort());
@@ -1101,14 +1101,21 @@ test('Agent-First CLI：brief、--active/--cycle、--format agent 与 UTF-8 安�
 });
 
 test('结构化错误契约（--format json）：stderr 单条 JSON、近似 slug 建议与退出码 64', async () => {
-  const missing = await run(WORKBENCH, ['context', '--slug', 'example-infr', '--format', 'json']);
-  assert.equal(missing.code, EXIT_USAGE);
-  assert.equal(missing.stdout.trim(), '');
-  const parsed = JSON.parse(missing.stderr.trim());
-  assert.equal(parsed.ok, false);
-  assert.equal(parsed.error_code, 'opportunity_not_found');
-  assert.ok(Array.isArray(parsed.suggestions));
-  assert.ok(parsed.suggestions.includes('example-infra'));
+  const probeSlug = `test-suggest-target-${Date.now()}`;
+  const probeDir = join(ROOT, 'interview-prep/opportunities', probeSlug);
+  try {
+    assert.equal((await run(WORKBENCH, ['new-opportunity', '--slug', probeSlug, '--company', '测试科技', '--role', '系统研发'])).code, 0);
+    const missing = await run(WORKBENCH, ['context', '--slug', probeSlug.slice(0, -1), '--format', 'json']);
+    assert.equal(missing.code, EXIT_USAGE);
+    assert.equal(missing.stdout.trim(), '');
+    const parsed = JSON.parse(missing.stderr.trim());
+    assert.equal(parsed.ok, false);
+    assert.equal(parsed.error_code, 'opportunity_not_found');
+    assert.ok(Array.isArray(parsed.suggestions));
+    assert.ok(parsed.suggestions.includes(probeSlug));
+  } finally {
+    await rm(probeDir, { recursive: true, force: true });
+  }
 
   const conflict = await run(WORKBENCH, ['list', '--json', '--format', 'agent']);
   assert.equal(conflict.code, EXIT_USAGE);
